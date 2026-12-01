@@ -52,3 +52,6 @@ git push -u origin main
 - EIS Plus (gyro): sudut gyro kini diambil di tengah eksposur frame (setengah waktu eksposur + setengah rolling shutter dari hasil kamera), bukan di awal eksposur. Sebelumnya koreksi tertinggal puluhan milidetik sehingga getaran frekuensi tinggi hampir tidak teredam, terutama di 30 fps
 - Basis waktu gyro dicocokkan dengan cap waktu frame yang sebenarnya (realtime atau monotonic), tidak hanya mengandalkan klaim HAL; selisihnya dicatat di log
 - Unlock 60 fps diverifikasi: bila dua pengukuran berturut-turut di bawah 45 fps (HAL hanya sanggup 30, seperti pada perangkat dengan "1080p maks: 30 fps"), kamera dikunci ke 30 fps + EIS Plus dan label tidak lagi menyesatkan. Keputusan diingat sampai Unlock di-toggle
+
+## v1.5.1
+- Cermin kamera depan: kunci pengaturan diganti (`mirror_front_v2`, `mirror_front_save_v2`) sehingga nilai lama yang tersimpan mati tidak lagi menimpa default. Pratinjau, foto, dan video kamera depan kini dicermin secara default (bisa dimatikan di Pengaturan → Tampilan)
