@@ -559,6 +559,7 @@ class MainActivity : Activity(), CameraController.Callback, SensorEventListener 
 
     private fun toggleUnlock() {
         prefs.unlockEis = !prefs.unlockEis
+        prefs.no60 = 0
         showMsg(if (prefs.unlockEis) "Unlock EIS 1080p 60 fps: AKTIF" else "Unlock EIS 1080p 60 fps: MATI")
         ctrl.reconfigure()
     }

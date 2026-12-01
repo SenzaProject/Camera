@@ -57,7 +57,9 @@ class Prefs(context: Context) {
     var glass by bool("glass", true)
     var dualLayout by int("dual_layout", 0)       // 0 atas-bawah, 1 gambar-dalam-gambar
     var dualSwap by bool("dual_swap", false)
-    var mirrorFront by bool("mirror_front", true)
+    var mirrorFront by bool("mirror_front", true)             // pratinjau kamera depan dicermin
+    var mirrorFrontSave by bool("mirror_front_save", true)    // foto dan video kamera depan disimpan dalam mode cermin
     var stabGyro by bool("stab_gyro", true)       // EIS Plus berbasis gyroscope
     var stabLevel by int("stab_level", 1)         // 0 ringan, 1 normal, 2 kuat
+    var no60 by int("no60_mask", 0)               // bit 1 = kamera belakang, bit 2 = depan: 60 fps terbukti tidak tercapai (HAL membatasi 30)
 }

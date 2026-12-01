@@ -24,6 +24,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Range
 import android.util.Size
@@ -119,7 +120,7 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
     private var pendingNext: (() -> Unit)? = null
     private var jpegW = 0
     private var jpegH = 0
-    private class Shot(val mode: Mode, val extra: Float)
+    private class Shot(val mode: Mode, val extra: Float, val mirror: Boolean)
     private val shotModes = java.util.concurrent.ConcurrentLinkedQueue<Shot>()
     private var halMin = 1f
     private var halMax = 1f
@@ -138,6 +139,18 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
 
     private var fpsWindowStart = 0L
     private var fpsFrames = 0
+    private var fpsReports = 0
+    private var forced60 = false           // 60 fps diminta lewat Unlock (di luar daftar HAL), jadi perlu diverifikasi dengan pengukuran
+    private var slow60 = 0
+
+    // Pemantau frame pertama: HAL bisa menerima sesi tetapi tidak pernah mengirim frame (pratinjau hitam, tanpa error)
+    private var readyAt = 0L
+    private var resultCount = 0L
+    private var errLogged = 0
+
+    private companion object {
+        const val FIRST_FRAME_TIMEOUT_MS = 3000L
+    }
 
     // ---------------------------------------------------------------- API
 
@@ -357,7 +370,8 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
                 return@post
             }
             try {
-                pipeline?.attachRecorder(r.surface, glOut.width, glOut.height)
+                if (pipeline?.attachRecorder(r.surface, glOut.width, glOut.height) == false)
+                    throw IllegalStateException("renderer GL tidak bisa tersambung ke perekam")
                 r.start()
                 recording = true
                 if (prefs.shutterSound) sound.play(MediaActionSound.START_VIDEO_RECORDING)
@@ -557,6 +571,13 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
         val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
         fpsWindowStart = 0L
         fpsFrames = 0
+        fpsReports = 0
+        slow60 = 0
+        forced60 = false
+        resultCount = 0L
+        errLogged = 0
+        readyAt = 0L
+        if (front) CamLog.add("cermin kamera depan: pratinjau=${prefs.mirrorFront} simpan=${prefs.mirrorFrontSave}")
         try {
             if (mode.video) configureVideo(dev, st, ch, map) else configurePhoto(dev, st, ch, map)
         } catch (e: Exception) {
@@ -593,11 +614,16 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
 
     private fun configureVideo(dev: CameraDevice, st: SurfaceTexture, ch: CameraCharacteristics, map: StreamConfigurationMap) {
         val tl = mode == Mode.TIMELAPSE
-        val unlock = prefs.unlockEis && !tl
-        val h = if (tl) 1080 else if (unlock || mode == Mode.VLOG) 1080 else prefs.videoHeight
-        var fps = if (tl) 30 else if (unlock) 60 else if (mode == Mode.VLOG) 30 else prefs.videoFps
+        val unlockOn = prefs.unlockEis && !tl
+        // Bila pengukuran sebelumnya membuktikan HAL tidak sanggup 60 fps, jangan dipaksa lagi (hanya berlaku sampai Unlock di-toggle)
+        val blocked60 = unlockOn && (prefs.no60 and (if (front) 2 else 1)) != 0
+        val unlock = unlockOn && !blocked60
+        val h = if (tl) 1080 else if (unlockOn || mode == Mode.VLOG) 1080 else prefs.videoHeight
+        var fps = if (tl) 30 else if (unlock) 60 else if (unlockOn || mode == Mode.VLOG) 30 else prefs.videoFps
         val stabWanted = !tl && prefs.eis
         if (attempt >= 1) fps = min(fps, 30)
+        forced60 = unlock && attempt == 0 && fps >= 60
+        if (blocked60 && attempt == 0) CamLog.add("60 fps dilewati: HAL terbukti membatasi ke 30 fps di kamera ini")
         videoHeight = h
         videoFps = fps
 
@@ -611,8 +637,11 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
 
         // Jalur GL dipakai bila beauty video atau EIS Plus (gyro) aktif
         val gyroWanted = !front && stabWanted && prefs.stabGyro
-        val wantGl = !tl && !glDisabled && attempt < 2 && h <= 1080 && (prefs.beauty > 0 || gyroWanted)
+        // MediaRecorder menerima frame sensor apa adanya, jadi cermin hasil video hanya bisa lewat renderer GL
+        val mirrorSave = front && prefs.mirrorFrontSave && !tl
+        val wantGl = !tl && !glDisabled && attempt < 2 && h <= 1080 && (prefs.beauty > 0 || gyroWanted || mirrorSave)
         if (wantGl && tryGlVideo(dev, st, ch, vs, fps, unlock, stabWanted)) return
+        if (mirrorSave) CamLog.add("cermin hasil video tidak aktif: jalur GL tidak dipakai (attempt=$attempt tinggi=$h glDisabled=$glDisabled)")
 
         var eis = stabWanted
         if (attempt >= 2) eis = false
@@ -631,10 +660,11 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
         b.addTarget(rs)
         builder = b
         applyCommon(b, true)
-        pickFpsRange(ch, fps, unlock && attempt == 0)?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        val rng = pickFpsRange(ch, fps, unlock && attempt == 0)
+        rng?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         applyStabilization(b, eis, unlock && attempt == 0 && eis)
         val resLabel = vs.height
-        CamLog.add("video ${mode.name} attempt=$attempt ${vs.width}x${vs.height}@$fps eis=$eis unlock=$unlock")
+        CamLog.add("video ${mode.name} attempt=$attempt ${vs.width}x${vs.height}@$fps eis=$eis unlock=$unlock rng=$rng${rangeNote(ch, rng)}")
         main.post { cb.onVideoStatus(resLabel, fps, eis, false) }
         createSession(dev, listOf(ps, rs), b, attempt < 2)
     }
@@ -648,7 +678,9 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
         val pl = GlPipeline(ctx, st, 1, 0)
         pl.aspect[0] = upW.toFloat() / upH
         pl.sensorOri[0] = sensorOri
-        pl.mirror[0] = front && prefs.mirrorFront
+        pl.mirror[0] = front && prefs.mirrorFront                 // pratinjau
+        pl.recMirror[0] = front && prefs.mirrorFrontSave          // hasil rekaman, terpisah dari pratinjau
+        pl.separateRecMirror = true
         val bi = prefs.beauty.coerceIn(0, 4)
         pl.beauty = Beauty.SMOOTH[bi]
         pl.bright = Beauty.BRIGHT[bi]
@@ -681,22 +713,34 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
         glOut = Size(upW, upH)
         previewSize = vs
         main.post { cb.onPreviewSize(vs.width, vs.height); cb.onViewMirror(false) }
-        val hint = ((jpegOrientation() - sensorOri) % 360 + 360) % 360
+        // Bingkai rekaman sudah tegak menurut orientasi sensor. Tanpa cermin, kamera depan perlu putar -rot. Bila bingkai
+        // dicermin horizontal di bingkai itu, putarnya harus +rot supaya cermin tetap kiri-kanan di layar saat ponsel miring
+        // (kalau tidak, video landscape malah terbalik atas-bawah).
+        val hint = if (front && prefs.mirrorFrontSave) ((orientation + 45) / 90 * 90) % 360
+        else ((jpegOrientation() - sensorOri) % 360 + 360) % 360
         prepareRecorder(Size(upW, upH), fps, false, hint)
 
         val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
         b.addTarget(surfaces[0])
         builder = b
         applyCommon(b, true)
-        pickFpsRange(ch, fps, unlock && attempt == 0)?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        val rng = pickFpsRange(ch, fps, unlock && attempt == 0)
+        rng?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         val halEis = stab && !gyroUsed
         applyStabilization(b, halEis, unlock && attempt == 0 && halEis)
         videoEis = stab
         stabKind = if (gyroUsed) 2 else if (halEis) 1 else 0
-        CamLog.add("video GL ${mode.name} attempt=$attempt ${vs.width}x${vs.height}@$fps keluar=${upW}x$upH gyro=$gyroUsed halEis=$halEis beauty=$bi")
+        CamLog.add("video GL ${mode.name} attempt=$attempt ${vs.width}x${vs.height}@$fps keluar=${upW}x$upH gyro=$gyroUsed halEis=$halEis beauty=$bi rng=$rng${rangeNote(ch, rng)}")
         main.post { cb.onVideoStatus(vs.height, fps, stab, false) }
         createSession(dev, listOf(surfaces[0]), b, attempt < 2)
         return true
+    }
+
+    /** Penanda di log bila rentang fps yang diminta tidak ada di daftar HAL (dipaksa oleh Unlock). */
+    private fun rangeNote(ch: CameraCharacteristics, r: Range<Int>?): String {
+        if (r == null) return ""
+        val ranges = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return ""
+        return if (ranges.contains(r)) "" else " (di luar daftar HAL)"
     }
 
     private fun pickFpsRange(ch: CameraCharacteristics, fps: Int, force: Boolean): Range<Int>? {
@@ -816,9 +860,11 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
                     return
                 }
                 session = s
+                readyAt = SystemClock.elapsedRealtime()
                 CamLog.add("sesi siap (${mode.name}, attempt=$attempt)")
                 startRepeating(true)
                 announceMode()
+                armFrameWatchdog(s, myGen)
             }
 
             override fun onClosed(s: CameraCaptureSession) {
@@ -843,6 +889,24 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
             configuring = false
             throw e
         }
+    }
+
+    /**
+     * HAL kadang menerima sesi (onConfigured) dan permintaan berulang tanpa error, tetapi tidak pernah mengirim frame,
+     * misalnya setelah pindah dari sesi foto ke video 60 fps. Hasilnya pratinjau hitam dan tidak ada callback gagal,
+     * jadi tangga fallback (30 fps, lalu jalur biasa tanpa EIS) tidak pernah jalan. Pemantau ini menganggap
+     * "tidak ada frame" sebagai kegagalan sesi supaya tangga itu dijalankan.
+     */
+    private fun armFrameWatchdog(s: CameraCaptureSession, g: Int) {
+        if (g != gen) return
+        handler.postDelayed({
+            if (g != gen || session !== s || recording) return@postDelayed
+            val gotFrame = pipeline?.let { it.frames > 0L } ?: (resultCount > 0L)
+            if (!gotFrame) {
+                CamLog.add("tidak ada frame ${FIRST_FRAME_TIMEOUT_MS} ms setelah sesi siap (${mode.name}, attempt=$attempt)")
+                onSessionFailed("tidak ada frame")
+            }
+        }, FIRST_FRAME_TIMEOUT_MS)
     }
 
     private fun announceMode() {
@@ -885,9 +949,18 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
 
     private val repeatCb = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            if (resultCount++ == 0L && readyAt != 0L) {
+                CamLog.add("hasil kamera pertama +${SystemClock.elapsedRealtime() - readyAt} ms")
+            }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExp = it }
-            if (mode.video) trackFps(result)
+            if (mode.video) {
+                pipeline?.setFrameTiming(
+                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L,
+                    result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
+                )
+                trackFps(result)
+            }
             if (wantFaces()) {
                 if ((++faceTick) % 2 == 0) processFaces(result)
             } else if (lastFaceCount != 0) {
@@ -897,7 +970,10 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
         }
 
         override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-            CamLog.add("capture gagal reason=${failure.reason}")
+            // REASON_FLUSHED (1) wajar: permintaan yang masih antre dibuang saat rekaman dihentikan atau sesi ditutup.
+            if (failure.reason == CaptureFailure.REASON_FLUSHED) return
+            // REASON_ERROR (0) bisa membanjir pada 60 fps, jadi dibatasi per sesi supaya log tidak penuh.
+            if (errLogged++ < 5) CamLog.add("capture gagal reason=ERROR frame=${failure.frameNumber}")
         }
     }
 
@@ -947,8 +1023,31 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
             val h = videoHeight
             fpsWindowStart = ts
             fpsFrames = 0
+            // Dua jendela pertama dicatat supaya kelihatan apakah 60 fps benar-benar tercapai atau HAL membatasi ke 30
+            if (fpsReports < 2) {
+                fpsReports++
+                CamLog.add("fps terukur=$fps diminta=$videoFps")
+            }
             main.post { cb.onVideoStatus(h, fps, eisOn, true) }
+            checkForced60(fps)
         }
+    }
+
+    /**
+     * Unlock memaksa rentang 60 fps yang tidak ada di daftar HAL. Sebagian HAL menerimanya tanpa error tetapi tetap mengirim
+     * 30 fps, sehingga label "60 fps" menyesatkan. Bila dua jendela pengukuran berturut-turut jauh di bawah 60, kunci
+     * kamera ini ke 30 fps (EIS Plus tetap aktif) dan ingat keputusan itu sampai Unlock di-toggle.
+     */
+    private fun checkForced60(fps: Int) {
+        if (!forced60 || recording) return
+        if (fps < 45) slow60++ else { slow60 = 0; return }
+        if (slow60 < 2) return
+        slow60 = 0
+        forced60 = false
+        prefs.no60 = prefs.no60 or (if (front) 2 else 1)
+        CamLog.add("60 fps tidak tercapai (terukur=$fps), HAL membatasi; beralih ke 30 fps")
+        msg("Perangkat hanya sanggup 30 fps di 1080p. Beralih ke 30 fps + stabilisasi")
+        reconfigure()
     }
 
     private fun startRepeating(initial: Boolean = false) {
@@ -998,7 +1097,7 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
                     if (flash == 2) CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH else CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
             }
             if (prefs.shutterSound) sound.play(MediaActionSound.SHUTTER_CLICK)
-            shotModes.add(Shot(mode, extraZoom))
+            shotModes.add(Shot(mode, extraZoom, front && prefs.mirrorFrontSave))
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
                     msg("Gagal mengambil foto")
@@ -1027,11 +1126,12 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
             val shot = shotModes.poll()
             val shotMode = shot?.mode ?: Mode.AI_CAM
             val extra = shot?.extra ?: 1f
+            val mirror = shot?.mirror ?: false
             var bytes = raw
             var processed = false
             val wantPortrait = shotMode == Mode.PORTRAIT
             val wantBeauty = prefs.beauty > 0
-            if (wantPortrait || wantBeauty || prefs.watermark || extra > 1.02f) {
+            if (wantPortrait || wantBeauty || prefs.watermark || extra > 1.02f || mirror) {
                 try {
                     var bmp = Watermark.loadUpright(raw)
                     var changed = false
@@ -1041,6 +1141,11 @@ class CameraController(private val ctx: Context, private val prefs: Prefs, priva
                         val c = Bitmap.createBitmap(bmp, (bmp.width - cw) / 2, (bmp.height - chh) / 2, cw, chh)
                         if (c !== bmp) bmp.recycle()
                         bmp = if (c.isMutable) c else c.copy(Bitmap.Config.ARGB_8888, true).also { c.recycle() }
+                        changed = true
+                    }
+                    // Cermin dulu, baru potret/beauty/watermark: teks watermark tidak boleh ikut terbalik
+                    if (mirror) {
+                        Watermark.mirrorInPlace(bmp)
                         changed = true
                     }
                     if (wantPortrait) {

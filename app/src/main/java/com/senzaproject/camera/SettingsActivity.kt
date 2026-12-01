@@ -178,7 +178,7 @@ class SettingsActivity : Activity() {
         section("Video")
         card(
             switchRow("Unlock EIS 1080p 60 fps", "Paksa 1080p 60 fps + stabilisasi di mode VIDEO dan VLOG. Jika HAL menolak, otomatis turun ke 30 fps",
-                { prefs.unlockEis }) { prefs.unlockEis = it }.first,
+                { prefs.unlockEis }) { prefs.unlockEis = it; prefs.no60 = 0 }.first,
             valueRow("Resolusi video", "Dipakai saat Unlock EIS mati", {
                 if (prefs.videoHeight >= 2160) "4K" else prefs.videoHeight.toString() + "p"
             }) { prefs.videoHeight = cycle(listOf(720, 1080, 2160), prefs.videoHeight) },
@@ -225,6 +225,8 @@ class SettingsActivity : Activity() {
             switchRow("Kaca cair (blur nyata)", "Latar panel diburamkan dari pratinjau kamera. Matikan untuk hemat baterai",
                 { prefs.glass }) { prefs.glass = it }.first,
             switchRow("Cermin pratinjau kamera depan", null, { prefs.mirrorFront }) { prefs.mirrorFront = it }.first,
+            switchRow("Cermin hasil kamera depan", "Foto dan video kamera depan disimpan seperti di pratinjau, tidak seperti kamera belakang. Selang waktu belum didukung",
+                { prefs.mirrorFrontSave }) { prefs.mirrorFrontSave = it }.first,
             valueRow("Tata letak video ganda", null, { if (prefs.dualLayout == 0) "Atas-bawah" else "Gambar dalam gambar" }) {
                 prefs.dualLayout = 1 - prefs.dualLayout
             }

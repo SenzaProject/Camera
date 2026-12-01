@@ -125,7 +125,8 @@ class DualCamera(private val ctx: Context, private val prefs: Prefs, private val
                 return@post
             }
             try {
-                pl.attachRecorder(r.surface, outW, outH)
+                if (!pl.attachRecorder(r.surface, outW, outH))
+                    throw IllegalStateException("renderer GL tidak bisa tersambung ke perekam")
                 r.start()
                 recording = true
                 if (prefs.shutterSound) sound.play(MediaActionSound.START_VIDEO_RECORDING)

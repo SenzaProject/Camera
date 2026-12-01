@@ -21,13 +21,14 @@ import kotlin.math.min
 /** Log kecil yang disimpan di preferensi supaya bisa dibaca dari layar Pengaturan. */
 object CamLog {
     private var prefs: Prefs? = null
+    private val fmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)   // dipakai hanya dari add() yang @Synchronized
     fun init(p: Prefs) { prefs = p }
 
     @Synchronized
     fun add(s: String) {
         val p = prefs ?: return
-        val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        val lines = (p.log.split("\n").filter { it.isNotBlank() } + "$t $s").takeLast(40)
+        val t = fmt.format(Date())
+        val lines = (p.log.split("\n").filter { it.isNotBlank() } + "$t $s").takeLast(120)
         p.log = lines.joinToString("\n")
     }
 
@@ -92,7 +93,8 @@ object DeviceInfo {
         return name
     }
 
-    /** Hasil di-cache; dihitung ulang kalau build ROM berubah. */
+    /** Hasil di-cache; dihitung ulang kalau build ROM berubah. @Synchronized: beberapa thread (kamera, Pengaturan) memanggil bersamaan. */
+    @Synchronized
     fun get(ctx: Context, p: Prefs): String {
         if (p.deviceName.isBlank() || p.deviceFp != Build.FINGERPRINT + "#2") {
             p.deviceName = resolve(ctx)
@@ -102,6 +104,7 @@ object DeviceInfo {
         return p.deviceName
     }
 
+    @Synchronized
     fun refresh(ctx: Context, p: Prefs): String {
         p.deviceName = ""
         return get(ctx, p)
@@ -161,6 +164,23 @@ object Watermark {
             bmp = c
         }
         return bmp
+    }
+
+    /** Balik horizontal di tempat (tanpa bitmap kedua, hemat memori untuk foto 12 MP+). Bitmap harus mutable. */
+    fun mirrorInPlace(bmp: Bitmap) {
+        val w = bmp.width
+        val h = bmp.height
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            bmp.getPixels(row, 0, w, 0, y, w, 1)
+            var i = 0
+            var j = w - 1
+            while (i < j) {
+                val t = row[i]; row[i] = row[j]; row[j] = t
+                i++; j--
+            }
+            bmp.setPixels(row, 0, w, 0, y, w, 1)
+        }
     }
 
     fun draw(bmp: Bitmap, text: String, pos: Int) {

@@ -40,8 +40,16 @@ class GlPipeline(private val appCtx: Context, private val previewSt: SurfaceText
     @Volatile var outH = 1920
     @Volatile private var released = false
 
+    /** Jumlah frame kamera yang sudah masuk ke renderer; dipakai pemantau frame pertama di CameraController. */
+    @Volatile var frames = 0L
+        private set
+
     val aspect = FloatArray(inputs) { 9f / 16f }      // lebar/tinggi gambar tegak
     val mirror = BooleanArray(inputs)
+    /** Cermin khusus untuk gambar yang masuk ke perekam; berlaku hanya bila [separateRecMirror] true, selain itu ikut [mirror]. */
+    val recMirror = BooleanArray(inputs)
+    @Volatile var separateRecMirror = false
+    private var drawingRec = false
     val sensorOri = IntArray(inputs) { 90 }
 
     // ---- Stabilizer gyro (EIS Plus)
@@ -63,6 +71,17 @@ class GlPipeline(private val appCtx: Context, private val previewSt: SurfaceText
     private val tmp = FloatArray(2)
     @Volatile private var stabZoom = 1.10f
     @Volatile private var tau = 0.45f
+
+    /**
+     * Cap waktu frame dari kamera = awal eksposur baris pertama. Gambar yang tampil adalah bagian tengah frame,
+     * jadi sudut gyro harus diambil sekitar setengah eksposur + setengah rolling shutter setelah cap itu.
+     * Tanpa ini koreksi tertinggal puluhan milidetik dan getaran frekuensi tinggi (5-10 Hz) nyaris tidak teredam.
+     */
+    @Volatile private var leadNs = 15_000_000L
+
+    fun setFrameTiming(exposureNs: Long, rollingSkewNs: Long) {
+        leadNs = (exposureNs / 2L + rollingSkewNs / 2L).coerceIn(2_000_000L, 40_000_000L)
+    }
 
     /** Level 0 = ringan, 1 = normal, 2 = kuat. Mengembalikan false bila perangkat tidak punya gyroscope. */
     fun enableStab(i: Int, fpxPx: Float, upWidthPx: Float, upHeightPx: Float, realtimeClock: Boolean, level: Int): Boolean {
@@ -86,11 +105,22 @@ class GlPipeline(private val appCtx: Context, private val previewSt: SurfaceText
     private fun computeStab(i: Int, ts: Long) {
         val g = gyro ?: return
         if (!tsOffSet[i]) {
-            tsOff[i] = if (tsRealtime[i]) 0L else (SystemClock.elapsedRealtimeNanos() - ts - 30_000_000L)
+            // Gyro memakai basis elapsedRealtime. Cap waktu kamera bisa berbasis realtime (BOOTTIME) atau monotonic (uptime);
+            // pilih basis yang cap waktunya paling dekat dengan "sekarang" supaya tidak bergantung pada klaim HAL saja.
+            val nowReal = SystemClock.elapsedRealtimeNanos()
+            val nowMono = System.nanoTime()
+            val dReal = abs(nowReal - ts)
+            val dMono = abs(nowMono - ts)
+            tsOff[i] = when {
+                tsRealtime[i] && dReal < 2_000_000_000L -> 0L
+                dMono < 2_000_000_000L && dMono < dReal -> nowReal - nowMono
+                dReal < 2_000_000_000L -> 0L
+                else -> nowReal - ts - 60_000_000L      // basis tak dikenal: anggap frame diambil ~60 ms lalu
+            }
             tsOffSet[i] = true
-            CamLog.add("EIS+ input $i: sumber waktu realtime=${tsRealtime[i]} offset=${tsOff[i] / 1_000_000} ms fpx=${fpx[i]}")
+            CamLog.add("EIS+ input $i: realtime=${tsRealtime[i]} offset=${tsOff[i] / 1_000_000} ms selisihReal=${dReal / 1_000_000} ms selisihMono=${dMono / 1_000_000} ms fpx=${fpx[i]}")
         }
-        if (!g.angleAt(ts + tsOff[i], ang)) return
+        if (!g.angleAt(ts + tsOff[i] + leadNs, ang)) return
         val l = lp[i]
         if (!lpInit[i]) {
             l[0] = ang[0]; l[1] = ang[1]; l[2] = ang[2]
@@ -220,6 +250,11 @@ class GlPipeline(private val appCtx: Context, private val previewSt: SurfaceText
             surfaces.add(Surface(st))
         }
         previewSurf = EGL14.eglCreateWindowSurface(dpy, cfg, previewSt, intArrayOf(EGL14.EGL_NONE), 0)
+        // Bila SurfaceTexture pratinjau masih terhubung ke produsen lain (mis. sesi kamera lama), EGL mengembalikan
+        // EGL_NO_SURFACE tanpa exception. Tanpa pengecekan ini pratinjau diam-diam tidak pernah digambar.
+        if (previewSurf == EGL14.EGL_NO_SURFACE) {
+            throw RuntimeException("eglCreateWindowSurface pratinjau gagal (EGL 0x${Integer.toHexString(EGL14.eglGetError())})")
+        }
     }
 
     private fun compile(type: Int, src: String): Int {
@@ -236,19 +271,28 @@ class GlPipeline(private val appCtx: Context, private val previewSt: SurfaceText
         return s
     }
 
-    fun attachRecorder(s: Surface, w: Int, hh: Int) {
+    /** false bila surface perekam tidak bisa dipasang; tanpa itu video yang tersimpan akan kosong. */
+    fun attachRecorder(s: Surface, w: Int, hh: Int): Boolean {
         val latch = CountDownLatch(1)
+        var ok = false
         h.post {
             try {
                 outW = w
                 outH = hh
-                recSurf = EGL14.eglCreateWindowSurface(dpy, cfg, s, intArrayOf(EGL14.EGL_NONE), 0)
+                val es = EGL14.eglCreateWindowSurface(dpy, cfg, s, intArrayOf(EGL14.EGL_NONE), 0)
+                if (es == EGL14.EGL_NO_SURFACE) {
+                    CamLog.add("GL attach recorder: EGL 0x${Integer.toHexString(EGL14.eglGetError())}")
+                } else {
+                    recSurf = es
+                    ok = true
+                }
             } catch (t: Throwable) {
                 CamLog.add("GL attach recorder: ${t.message}")
             }
             latch.countDown()
         }
         latch.await(2, TimeUnit.SECONDS)
+        return ok
     }
 
     fun detachRecorder() {
@@ -307,6 +351,7 @@ class GlPipeline(private val appCtx: Context, private val previewSt: SurfaceText
                     st.getTransformMatrix(mats[i])
                     fresh[i] = false
                     have[i] = true
+                    frames++
                     if (stab[i]) computeStab(i, st.timestamp)
                     if (!checked[i]) {
                         checked[i] = true
@@ -324,13 +369,16 @@ class GlPipeline(private val appCtx: Context, private val previewSt: SurfaceText
                 EGL14.eglQuerySurface(dpy, previewSurf, EGL14.EGL_HEIGHT, sz, 0)
                 val ph = sz[0]
                 GLES20.glViewport(0, 0, pw, ph)
+                drawingRec = false
                 drawScene()
                 EGL14.eglSwapBuffers(dpy, previewSurf)
             }
             if (recSurf != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglMakeCurrent(dpy, recSurf, recSurf, ctx)
                 GLES20.glViewport(0, 0, outW, outH)
+                drawingRec = true
                 drawScene()
+                drawingRec = false
                 EGLExt.eglPresentationTimeANDROID(dpy, recSurf, System.nanoTime())
                 EGL14.eglSwapBuffers(dpy, recSurf)
             }
@@ -374,7 +422,8 @@ class GlPipeline(private val appCtx: Context, private val previewSt: SurfaceText
             val f = sa / ra
             b0 = 0.5f - f / 2f; b1 = 0.5f + f / 2f
         }
-        if (mirror[i]) { val t = a0; a0 = a1; a1 = t }
+        val mir = if (drawingRec && separateRecMirror) recMirror[i] else mirror[i]
+        if (mir) { val t = a0; a0 = a1; a1 = t }
         val rot = if (needRot[i]) sensorOri[i] else 0
         vb.clear()
         put(i, x0, y0, a0, b0, rot)

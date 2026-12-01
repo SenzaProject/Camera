@@ -11,8 +11,8 @@ android {
         applicationId = "com.senzaproject.camera"
         minSdk = 34
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.0 Beta"
+        versionCode = 5
+        versionName = "1.5"
     }
 
     signingConfigs {
